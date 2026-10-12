@@ -3,7 +3,7 @@
 when not defined(nimony):
   import errorcodes
 
-when defined(linux):
+when defined(linux) or defined(standalone):
   func posixToErrorCode*(err: int32): ErrorCode =
     if err == 0'i32:
       Success
