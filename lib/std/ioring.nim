@@ -56,7 +56,7 @@ export types.Deadline, types.never, types.earlier, types.monoNow
 export types.after, types.afterMs, types.millisUntil, types.expired, types.`<`, types.`<=`
 export types.`==`
 export backend.IoTimedOut
-export backend.BackendRelays, backend.CqSize
+export backend.BackendRelays, backend.CqSize, backend.ioLane
 import ./ioring/platform
 import std/oserrors   # raiseOSError — `listenTcp`'s failures
 when defined(windows):
@@ -79,6 +79,57 @@ when defined(posix):
 
 var ringState: int = 0
 
+proc cancelById(lane: int; fd: cint; id: SeqNum): int =
+  ## Cancel the op `id` on `fd` if this lane still has it in flight; `1` if it
+  ## did, `0` if the op is gone (completed, or never on this lane) or is being
+  ## taken back already. Matching on the `SeqNum` as well as the fd is what
+  ## keeps a request for a closed descriptor's op from cancelling a newer op
+  ## on the same, recycled, number.
+  result = 0
+  for s in gSlots[lane].slotsForFd(fd):
+    if s.op.seqnum == id:
+      if s.cancelRes == 0:
+        cancelOp(lane, s, ECancelled)
+        result = 1
+      break
+  when not hasIocp:
+    # The last op on `fd` gone: drop the readiness registration too, as
+    # `submitPollRemove` does. Not on IOCP, where `forgetFd` means "the socket
+    # is being closed" and would orphan the socket's lane association.
+    if result > 0 and backendRelays.forgetFd != nil and
+        not gSlots[lane].hasPendingForFd(fd):
+      backendRelays.forgetFd(fd)
+
+proc serviceCancels(lane: int): bool =
+  ## Act on the cancel requests other threads posted for this lane. Answers
+  ## whether any op was cancelled.
+  ##
+  ## A request always follows its op: the submitter got the `SeqNum` from the
+  ## submit call. So an op not found here has either completed or is still in
+  ## this lane's op queue, at or before the queue position the request
+  ## recorded when it was posted. It is retried until the lane has dequeued
+  ## past that position, and then dropped: a busy lane whose queue never
+  ## empties still drops a request for an op that completed, after at most
+  ## one queue's worth of polls.
+  var reqs: seq[CancelRequest] = @[]
+  gOpQueues[lane].takeCancels(reqs)
+  if reqs.len == 0: return false
+  result = false
+  for req in reqs:
+    var r = req
+    gOpQueues[lane].refreshMark(r)
+    if cancelById(lane, r.fd, r.id) > 0:
+      result = true
+    elif gOpQueues[lane].mayStillBeQueued(r):
+      gOpQueues[lane].retryCancel r
+
+proc ringPoll(timeoutMs: int): bool {.nimcall.} =
+  ## One turn of this thread's lane: the backend's poll, then the cancel
+  ## requests other threads left for it. After, so that the ops the backend
+  ## just issued can be found by them.
+  result = backendRelays.poll(timeoutMs)
+  if serviceCancels(ioLane()): result = true
+
 when defined(windows):
   proc wsaStartup(wVersionRequested: uint16; lpWSAData: pointer): cint {.
     stdcall, importc: "WSAStartup", dynlib: "ws2_32.dll".}
@@ -98,7 +149,7 @@ proc setupRing() =
   initTimers()
   gCq = newSeq[IoCompletion](CqSize)
   initPlatformBackend()
-  gReactor = backendRelays.poll
+  gReactor = ringPoll
   gReactorWaits = backendRelays.waits
   # The release half of `threadpool.reactorReady`: the workers have been running
   # since `initPool` above, so everything the reactor reaches — the op queues,
@@ -164,12 +215,12 @@ proc enqueueOp(op: OpContext) =
       # empties that stripe, and it is asleep in its completion wait. Without
       # this the producer spins until the owner surfaces on its own idle budget.
       if foreign: iocpWake(lane)
-      discard backendRelays.poll(0)
+      discard ringPoll(0)
     if foreign:
       iocpWake(lane)
   else:
     while not gOpQueues[ioLane()].tryEnqueue(op, MaxOpQueue):
-      discard backendRelays.poll(0)
+      discard ringPoll(0)
 
 proc submitNop*(deadline: Deadline; cont = Continuation(fn: nil, env: nil);
                 resPtr: nil ptr int = nil): SeqNum =
@@ -474,7 +525,7 @@ proc pollCompletions*(comps: var openArray[IoCompletion]): int =
   ## completed. It used to only drain the queue, so a caller that submitted
   ## and then polled had not issued anything, and a `closeFd` in between
   ## found no slot to cancel.
-  discard backendRelays.poll(0)
+  discard ringPoll(0)
   result = 0
   gCqLock.acquire()
   while result < comps.len and gCqCount > 0:
@@ -508,9 +559,9 @@ proc cancelPendingOps(fd: cint): int =
   ## per-lane and unlocked, so a fd must be closed from the same thread that
   ## submitted its ops; ops another lane still holds for `fd` are not
   ## cancelled here and would leak the way described above. Cancelling those
-  ## needs a cross-lane request the owning lane drains from its own `poll`,
-  ## which this does not do yet. An op the kernel still owns (io_uring)
-  ## completes once the kernel gives it back (`cancelOp`).
+  ## needs a request the owning lane acts on from its own poll:
+  ## `requestCancel`. An op the kernel still owns (io_uring) completes once the
+  ## kernel gives it back (`cancelOp`).
   ##
   ## Returns how many ops were cancelled, which is what lets `submitPollRemove`
   ## tell its caller whether anything was actually in flight.
@@ -543,6 +594,7 @@ proc submitPollRemove*(fd: cint): int {.discardable.} =
   ## something you wait for, so this acts on this lane and answers at once.
   ##
   ## ⚠ **This lane only**, exactly like `closeFd` — see `cancelPendingOps`.
+  ## To take back an op another lane submitted, use `requestCancel`.
   ##
   ## ⚠ **The drain is load-bearing; do not remove it.** `submitPollAdd` only
   ## ENQUEUES, and the op becomes a slot when the lane next polls. Without the
@@ -559,8 +611,71 @@ proc submitPollRemove*(fd: cint): int {.discardable.} =
       backendRelays.forgetFd(fd)
     result = 0
   else:
-    discard backendRelays.poll(0)
+    discard ringPoll(0)
     result = cancelPendingOps(fd)
+
+proc requestCancel*(lane: int; fd: cint; id: SeqNum): int {.discardable.} =
+  ## Take back the op `id` — the `SeqNum` its `submit*` call returned — on
+  ## `fd`, from any thread. `lane` is the lane that submitted it: `ioLane()` on
+  ## the submitting thread, which the caller has to record at submit time.
+  ##
+  ## The op completes with `ECancelled` exactly as `submitPollRemove` would
+  ## have completed it on its own lane: its continuation is resumed, or a
+  ## completion is queued, and its slot is released. An op the kernel still
+  ## owns (io_uring, IOCP) is asked back and completes when the kernel returns
+  ## it, with `ECancelled` unless it had already succeeded, which then stands.
+  ## The fd stays open, and only this one op is cancelled: other ops on `fd`
+  ## stay in flight.
+  ##
+  ## Results:
+  ##
+  ## - `1`: called on a pool worker for its own lane, and the op was
+  ##   cancelled before this returned (after the drain `submitPollRemove`
+  ##   does).
+  ## - `0`: the request was queued for the lane, which acts on it at its next
+  ##   poll; the op's own completion is the only answer. Also `0` from a
+  ##   worker's own lane when the op is already gone.
+  ## - `-1`: nothing was done: `lane` is not a lane, or the lane's request
+  ##   queue is full (`MaxOpQueue` requests it has not polled for). The caller
+  ##   may try again later.
+  ##
+  ## Either way:
+  ##
+  ## - **An op that already completed is not touched.** Its one completion has
+  ##   been delivered, and the request is dropped without another.
+  ## - **A stale request cannot hit a newer op.** The match is on `id` as well
+  ##   as `fd`, so once `fd` is closed and the number reused, a request for the
+  ##   old op finds nothing to cancel. (`SeqNum`s wrap after 2^32 submits; a
+  ##   request would have to outlive that many to be confused.)
+  ##
+  ## **The trailing lane** is shared by every non-worker thread and is driven
+  ## by whichever of them polls it (see `ioLane`), so a request for it is
+  ## always queued, even from a non-worker: acting on it in place could race
+  ## the thread that drives the lane. The ring's limit of one non-worker
+  ## driving the ring at a time still applies.
+  ##
+  ## **Latency.** The request is acted on at the owning lane's next poll. A
+  ## pool worker polls its lane at least every millisecond even when idle (its
+  ## wait is bounded by the pool's idle budget), and on IOCP the lane's
+  ## completion port is woken at once, as for a cross-lane submit. The trailing
+  ## lane polls only while a thread is driving the ring (`waitCompletions`,
+  ## `pollCompletions`, or waiting on a `.passive` call).
+  if lane < 0 or lane >= ioLanes(): return -1
+  var lane = lane
+  when hasIocp:
+    # Where `enqueueOp` sent the op: a socket's ops live on its owner lane.
+    let owner = iocpOwnerLane(fd)
+    if owner >= 0: lane = owner
+  result = 0
+  if isPoolWorker() and lane == ioLane():
+    discard ringPoll(0)
+    result = cancelById(lane, fd, id)
+    # Not found, and the op may still be queued behind more than one drain
+    # batch: leave the request for the poll that issues it.
+    if result > 0 or not gOpQueues[lane].opMayStillBeQueued: return
+  if not gOpQueues[lane].tryPostCancel(fd, id): return -1
+  when hasIocp:
+    iocpWake(lane)
 
 func htons(x: uint16): uint16 {.inline.} =
   ## Header macro/libc shim; a byte swap on the little-endian targets.
@@ -600,7 +715,7 @@ when defined(posix):
     ## `cancelPendingOps`), deregister it from the backend, then close(2).
     when defined(illumos):
       # Materialize queued ops before closing a descriptor they still name.
-      discard backendRelays.poll(0)
+      discard ringPoll(0)
     discard cancelPendingOps(fd)
     discard posixClose(fd)
 

@@ -244,7 +244,7 @@ proc iouringPoll(timeoutMs: int): bool {.nimcall.} =
         # the next poll picks them up instead of losing them forever.
         gSlots[lane].freeSlot(s)
         for k in i..<n:
-          discard gOpQueues[lane].tryEnqueue(buf[k], MaxOpQueue)
+          gOpQueues[lane].requeue(buf[k])
         break
       armDeadline(lane, s)
       sqe.userData = s.toPointer

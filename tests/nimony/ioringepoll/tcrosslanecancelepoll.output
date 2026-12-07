@@ -1,0 +1,12 @@
+parked worker lane: res_is_ECancelled=true op=opPollAdd fd_ok=true prompt=true
+fd still open: read=1
+completed op, other lane: extra=0
+completed op, trailing lane: cancelled=0 extra=0
+stale request after fd reuse: reused=true extra=0
+newer op still armed: res_is_ECancelled=true
+op queued behind a full batch: res_is_ECancelled=true
+worker's own lane: cancelled=1 res_is_ECancelled=true
+trailing lane, from its driver: cancelled=0 res_is_ECancelled=true
+no such lane: -1 -1
+busy lane, stale requests: retry list bounded=true
+op pushed back behind its request's mark: cancelled=true

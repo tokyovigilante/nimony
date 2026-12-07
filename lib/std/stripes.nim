@@ -29,6 +29,9 @@ type
     ## initialised stripe must not be moved.
     lock*: SysLock
     head*, tail*, count*: int
+    pushed*: int
+      ## Items ever enqueued; an item's queue position is the value this had
+      ## when it went in. Wraps only after 2^63 items.
     data*: seq[T]
 
 proc init*[T: HasDefault](s: var FifoStripe[T]; capacity: int) =
@@ -43,6 +46,7 @@ proc tryEnqueue*[T: HasDefault](s: var FifoStripe[T]; item: T): bool =
     s.data[s.tail and (s.data.len - 1)] = item
     s.tail = (s.tail + 1) and (s.data.len - 1)
     inc s.count
+    inc s.pushed
   releaseSys(s.lock)
 
 proc tryBulkEnqueue*[T: HasDefault](s: var FifoStripe[T]; items: openArray[T]): int =
@@ -55,6 +59,7 @@ proc tryBulkEnqueue*[T: HasDefault](s: var FifoStripe[T]; items: openArray[T]): 
       s.data[s.tail and (s.data.len - 1)] = items[i]
       s.tail = (s.tail + 1) and (s.data.len - 1)
   inc s.count, result
+  inc s.pushed, result
   releaseSys(s.lock)
 
 proc tryBulkDequeue*[T: HasDefault](s: var FifoStripe[T]; bulkSize: int; buf: var openArray[T]): int =
@@ -105,6 +110,13 @@ proc tryEnqueue*[T: HasDefault](s: var FifoStripe[T]; item: T; maxCapacity: int)
     s.data[s.tail and (s.data.len - 1)] = item
     s.tail = (s.tail + 1) and (s.data.len - 1)
     inc s.count
+    inc s.pushed
+  releaseSys(s.lock)
+
+proc pushedCount*[T](s: var FifoStripe[T]): int =
+  ## `pushed`, read under the lock.
+  acquireSys(s.lock)
+  result = s.pushed
   releaseSys(s.lock)
 
 # --- LocalRing: a ring touched by one thread ---

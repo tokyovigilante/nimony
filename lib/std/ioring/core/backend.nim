@@ -8,7 +8,7 @@
 
 import ./types
 import ./slots
-import std/[threadpool, ticketlocks, stripes, syncio]
+import std/[atomics, threadpool, ticketlocks, stripes, syncio]
 
 const CqSize* = 4096
 const
@@ -16,6 +16,8 @@ const
     ## Starting capacity of a lane's deferred-op queue; it doubles when full,
   MaxOpQueue* = 8192
     ## up to this. Beyond it a submitter helps drain the queue instead.
+  InitialCancelQueue = 8
+    ## Cancel requests are rare; the queue grows like the op queue when not.
 
 type
   BackendRelays* = object
@@ -64,6 +66,22 @@ proc ioLane*(): int {.inline.} =
   if isPoolWorker(): threadIdx else: workerCount
 
 type
+  CancelRequest* = object
+    ## A request, posted from any thread, that a lane take back one of its ops
+    ## (`ioring.requestCancel`). The op is named by its fd and by the `SeqNum`
+    ## its submit returned; the pair, not the fd alone, is what keeps a late
+    ## request from cancelling a newer op on a recycled descriptor.
+    fd*: cint
+    id*: SeqNum
+    ownMark, sharedMark: int
+      ## How many ops had been pushed onto the lane's two op queues when the
+      ## request was posted. The op was pushed before that — the poster had
+      ## its `SeqNum` — so once the lane has dequeued this many from both, an
+      ## op still not found is gone for good (`mayStillBeQueued`).
+    epoch: int
+      ## The lane's `requeueEpoch` when the marks were taken. A newer epoch
+      ## means ops have been pushed back behind them since (`refreshMark`).
+
   OpQueue* = object
     ## One lane's deferred ops, split by who produces them.
     ##
@@ -82,6 +100,26 @@ type
     lane: int
     own: LocalRing[OpContext]
     shared: FifoStripe[OpContext]
+    cancels: FifoStripe[CancelRequest]
+      ## Cancel requests for this lane's ops, from any thread. Separate from
+      ## the ops so a request never takes an op's place in a drain batch.
+    retry: seq[CancelRequest]
+      ## Owner only: requests whose op was not found but may still be queued,
+      ## kept for the next poll (`retryCancel`).
+    ownIn: int
+      ## Ops ever pushed onto `own`. Written by the owner only, atomically,
+      ## because a poster on another thread reads it for its mark.
+    ownOut: int
+      ## Owner only: ops ever dequeued from `own`.
+    sharedOut: int
+      ## Owner only: ops ever dequeued from `shared` (`shared.pushed` counts
+      ## the pushes, under the stripe's lock).
+    requeueEpoch: int
+      ## How many times this lane has pushed back ops it dequeued (`requeue`),
+      ## which moves them behind the marks of requests already posted.
+      ## Written by the owner only, atomically: posters read it with their
+      ## marks. A count rather than a flag, so no request can miss a push-back
+      ## by arriving after the flag was cleared.
 
 var gOpQueues*: seq[OpQueue]
 
@@ -90,6 +128,7 @@ proc initOpQueues*() =
   for i in 0 ..< gOpQueues.len:
     gOpQueues[i].lane = i
     gOpQueues[i].shared.init(InitialOpQueue)
+    gOpQueues[i].cancels.init(InitialCancelQueue)
 
 proc tryEnqueue*(q: var OpQueue; op: OpContext; maxCapacity: int): bool =
   ## Push an op onto this lane. The unlocked ring is used only when the caller
@@ -98,6 +137,8 @@ proc tryEnqueue*(q: var OpQueue; op: OpContext; maxCapacity: int): bool =
   ## foreign thread.
   if isPoolWorker() and q.lane == threadIdx:
     result = q.own.tryEnqueue(op, maxCapacity)
+    if result:
+      atomicStore(q.ownIn, atomicLoad(q.ownIn, moRelaxed) + 1, moRelease)
   else:
     result = q.shared.tryEnqueue(op, maxCapacity)
 
@@ -107,8 +148,71 @@ proc tryBulkDequeue*(q: var OpQueue; bulkSize: int;
   ## submitted here), then whatever foreign threads left. The two were one FIFO
   ## before, so their relative order was never meaningful.
   result = q.own.tryBulkDequeue(bulkSize, buf)
-  if result == 0:
+  if result > 0:
+    q.ownOut += result
+  else:
     result = q.shared.tryBulkDequeue(bulkSize, buf)
+    q.sharedOut += result
+
+proc requeue*(q: var OpQueue; op: OpContext) =
+  ## Push back an op this lane dequeued but could not issue. The lane's owner
+  ## only. Its new place is behind the marks of requests already posted, so
+  ## it starts a new epoch, and each of those is re-marked (`refreshMark`).
+  discard q.tryEnqueue(op, MaxOpQueue)
+  atomicStore(q.requeueEpoch, atomicLoad(q.requeueEpoch, moRelaxed) + 1,
+              moRelease)
+
+proc markNow(q: var OpQueue; req: var CancelRequest) =
+  # The epoch first: a poster that sees the new epoch also sees the push-back
+  # that preceded it in the counts. One that sees the old epoch has its marks
+  # refreshed later, whatever counts it read.
+  req.epoch = atomicLoad(q.requeueEpoch, moAcquire)
+  req.ownMark = atomicLoad(q.ownIn, moAcquire)
+  req.sharedMark = q.shared.pushedCount
+
+proc mayStillBeQueued*(q: var OpQueue; req: CancelRequest): bool =
+  ## Whether `req`'s op could still be waiting in this lane's op queues. The
+  ## lane's owner only.
+  q.ownOut < req.ownMark or q.sharedOut < req.sharedMark
+
+proc opMayStillBeQueued*(q: var OpQueue): bool =
+  ## `mayStillBeQueued` for an op pushed before this call. The owner only.
+  var req = CancelRequest(fd: -1, id: SeqNum(0))
+  q.markNow(req)
+  result = q.mayStillBeQueued(req)
+
+proc tryPostCancel*(q: var OpQueue; fd: cint; id: SeqNum): bool =
+  ## Queue a cancel request for this lane; any thread may post. `false` when
+  ## the request queue is full: `MaxOpQueue` requests the lane has not polled.
+  var req = CancelRequest(fd: fd, id: id)
+  q.markNow(req)
+  result = q.cancels.tryEnqueue(req, MaxOpQueue)
+
+proc takeCancels*(q: var OpQueue; dest: var seq[CancelRequest]) =
+  ## Move every pending cancel request — the retried ones first, then the newly
+  ## posted — into the empty `dest`. The lane's owner only.
+  swap(dest, q.retry)
+  if q.cancels.count == 0: return   # the common case, answered without the lock
+  var buf {.noinit.}: array[32, CancelRequest]
+  while true:
+    let n = q.cancels.tryBulkDequeue(buf.len, buf)
+    for i in 0 ..< n: dest.add buf[i]
+    if n < buf.len: break
+
+proc retryCancel*(q: var OpQueue; req: CancelRequest) =
+  ## Hand `req` back to the next `takeCancels`. The lane's owner only.
+  q.retry.add req
+
+proc refreshMark*(q: var OpQueue; req: var CancelRequest) =
+  ## If ops were pushed back since `req` was marked, move its marks to the
+  ## queues' current ends: its op may be one of them. Once per push-back, not
+  ## on every poll. The lane's owner only.
+  if req.epoch != atomicLoad(q.requeueEpoch, moRelaxed):
+    q.markNow(req)
+
+proc pendingCancels*(q: var OpQueue): int =
+  ## Requests held for retry. The lane's owner only; for tests.
+  q.retry.len
 
 var gSlots*: seq[SlotArena]
 proc initSlots*() =
